@@ -510,22 +510,57 @@ function createDemoClient() {
     emit("message", TOPIK + "/" + channel, value, { retain: false });
   }
   const start = Date.now();
-  const sample = second => ({
-    suhu: Math.round((3.1 + .55 * Math.sin(second / 11) + .23 * Math.cos(second / 5)) * 10) / 10,
-    lembap: Math.round((63 + 4 * Math.sin(second / 16)) * 10) / 10
-  });
+  // Cerita demo: sensor dipasang di luar kulkas, di sekitar pintu, jadi yang terbaca suhu ruangan (~30 °C).
+  // Saat pintu dibuka, udara dingin dari dalam kulkas mengenai sensor: suhu langsung turun
+  // (sekitar 30 -> 28 -> 25 °C) dan kelembapan relatif naik sedikit. Setelah pintu ditutup,
+  // suhu pelan-pelan kembali ke suhu ruangan.
+  const SIKLUS = 40;          // panjang satu siklus demo (detik)
+  const BUKA_MULAI = 8;       // pintu dibuka di detik ke-8 tiap siklus
+  const BUKA_LAMA = 15;       // pintu terbuka selama 15 detik (peringatan muncul setelah batas)
+  const SUHU_DINGIN = 24.3;   // suhu terendah yang terbaca sensor saat kena udara dingin kulkas
+  const doorAt = second => {
+    const phase = ((second % SIKLUS) + SIKLUS) % SIKLUS;
+    const opened = phase >= BUKA_MULAI && phase < BUKA_MULAI + BUKA_LAMA;
+    return { opened, elapsed: opened ? phase - BUKA_MULAI : 0 };
+  };
+  const suhuRuangan = second => 30.2 + .35 * Math.sin(second / 47);   // suhu ruangan, naik-turun pelan
+  const sim = { second: -100, suhu: suhuRuangan(-100) };
+  function step() {
+    sim.second++;
+    const { opened } = doorAt(sim.second);
+    const target = opened ? SUHU_DINGIN : suhuRuangan(sim.second);
+    // pintu terbuka: turun cepat; pintu tertutup: naik lagi lebih pelan
+    sim.suhu += (target - sim.suhu) * (opened ? .22 : .14);
+  }
+  const sample = second => {
+    while (sim.second < second) step();
+    const suhu = sim.suhu + .08 * Math.sin(second * 1.7) + .05 * Math.cos(second * 2.9);
+    const turun = Math.max(0, suhuRuangan(second) - suhu);   // makin dingin, kelembapan relatif makin naik
+    return {
+      suhu: Math.round(suhu * 10) / 10,
+      lembap: Math.round((64 + 1.5 * Math.sin(second / 23) + 1.4 * turun) * 10) / 10
+    };
+  };
+  const batasDemo = Number(params.get("demoLimit")) || 5;
   const samples = [];
-  for (let i = -64; i < 0; i += 2) samples.push({ t: start + i * 1000, ...sample(i) });
-  const history = [{ buka: start - 45000, tutup: start - 36000, alarm: true }];
+  const history = [];
+  let bukaSejak = null;
+  for (let i = -90; i < 0; i++) {
+    const { opened } = doorAt(i);
+    if (opened && bukaSejak === null) bukaSejak = i;
+    if (!opened && bukaSejak !== null) {
+      history.unshift({ buka: start + bukaSejak * 1000, tutup: start + i * 1000, alarm: i - bukaSejak > batasDemo });
+      bukaSejak = null;
+    }
+    if (i >= -64 && i % 2 === 0) samples.push({ t: start + i * 1000, ...sample(i) });
+  }
   demoMemory.set(KUNCI_SIMPAN, JSON.stringify({
     titik: samples, mentah: [], riwayat: history, jumlahBuka: history.length
   }));
   let previousDoor, previousAlarm;
   function tick() {
     const second = Math.floor((Date.now() - start) / 1000);
-    const phase = second % 32;
-    const opened = phase >= 7 && phase < 22;
-    const elapsed = opened ? phase - 7 : 0;
+    const { opened, elapsed } = doorAt(second);
     const door = opened ? "TERBUKA" : "TERTUTUP";
     const warning = opened && elapsed >= Number(document.getElementById("limit").defaultValue);
     if (door !== previousDoor) send("pintu", door);
