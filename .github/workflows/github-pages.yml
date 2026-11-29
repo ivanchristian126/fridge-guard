@@ -17,6 +17,7 @@ on:
 
 # Izin minimum yang dibutuhkan actions/deploy-pages
 permissions:
+  actions: read
   contents: read
   pages: write
   id-token: write
@@ -48,6 +49,19 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with:
           path: dashboard # HTML biasa, tidak perlu build
+
+      - name: Tunggu artifact GitHub Pages tersedia
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in {1..10}; do
+            if [ "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq 'any(.artifacts[]; .name == "github-pages" and (.expired | not))')" = "true" ]; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "GitHub Pages artifact was not visible after 20 seconds." >&2
+          exit 1
 
       - name: Publish ke GitHub Pages
         id: deployment
