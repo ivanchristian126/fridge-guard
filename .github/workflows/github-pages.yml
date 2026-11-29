@@ -28,12 +28,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  # Job 1: bungkus folder dashboard jadi artifact "github-pages"
+  build:
     runs-on: ubuntu-latest
-    name: Deploy
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    name: Build
     steps:
       - uses: actions/checkout@v4
 
@@ -49,6 +47,18 @@ jobs:
         with:
           path: dashboard # HTML biasa, tidak perlu build
 
+  # Job 2: deploy artifact ke GitHub Pages.
+  # Dipisah dari job build (pola resmi GitHub) supaya artifact sudah benar-benar
+  # tersimpan sebelum deploy-pages mencarinya. Kalau upload & deploy di job yang
+  # sama, kadang muncul error "No artifacts named github-pages were found".
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    name: Deploy
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Publish ke GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
