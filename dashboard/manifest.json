@@ -1,0 +1,16 @@
+{
+  "name": "FridgeGuard Kelompok 7",
+  "short_name": "FridgeGuard",
+  "description": "Pantau suhu, kelembapan, dan pintu kulkas secara real-time.",
+  "lang": "id",
+  "start_url": "./#dashboard",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0b1825",
+  "theme_color": "#0b1825",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

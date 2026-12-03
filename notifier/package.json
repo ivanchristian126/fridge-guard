@@ -1,0 +1,18 @@
+{
+  "name": "fridgeguard-notifier",
+  "version": "1.0.0",
+  "description": "Kirim notifikasi push FridgeGuard (pintu kulkas lupa ditutup, alat offline) walau dashboard ditutup",
+  "type": "module",
+  "main": "notifier.js",
+  "private": true,
+  "scripts": {
+    "start": "node notifier.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "mqtt": "^5.17.0",
+    "web-push": "^4.0.0"
+  }
+}

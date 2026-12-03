@@ -4,6 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FridgeGuard Dashboard</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="theme-color" content="#0b1825">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <style>
   :root {
     color-scheme: dark;
@@ -266,6 +271,10 @@
   .notice { padding: 11px 16px; border-radius: 14px; color: var(--warning); background: #44372a; font-size: 13px; }
   .demo-status { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 14px; background: #183c48; border-radius: 12px; }
   .demo-frame { position: fixed; z-index: 100; inset: 0; width: 100%; height: 100%; border: 0; background: var(--page); }
+  .device-card > .note { margin-top: 6px; }
+  #push-help { margin-top: 14px; }
+  #push-card dd.is-good { color: var(--good); }
+  #push-card dd.is-warning { color: var(--warning); }
   body:has(.demo-frame) { overflow: hidden; }
   .section-head { flex-wrap: wrap; }
   .mobile-brand { display: none; }
@@ -471,6 +480,14 @@
         <dt>Broker</dt><dd><code id="info-broker"></code></dd><dt>Topik</dt><dd><code id="info-topik"></code></dd>
         <dt>Koneksi</dt><dd id="device-broker">&ndash;</dd><dt>Status alat</dt><dd id="device-state">&ndash;</dd>
       </dl></article>
+      <article class="card device-card" id="push-card"><h2>Notifikasi push</h2>
+        <p class="note">Peringatan pintu kulkas lupa ditutup dan alat offline tetap masuk ke HP/laptop walaupun tab dashboard sudah ditutup. Aktifkan lewat tombol &ldquo;Aktifkan alert&rdquo; di kanan atas.</p>
+        <dl>
+          <dt>Server notifier</dt><dd id="push-server">&ndash;</dd>
+          <dt>Perangkat ini</dt><dd id="push-device">&ndash;</dd>
+        </dl>
+        <p class="note" id="push-help" hidden></p>
+      </article>
       <div class="settings-grid">
         <article class="card"><h2>Peringatan pintu terbuka</h2><p class="note">Atur batas peringatan visual di browser ini. Alarm LED mengikuti pengaturan ESP32.</p>
           <form id="limit-form" class="controls"><label for="limit">Batas (detik)</label><input id="limit" type="number" min="1" max="3600" step="1" required value="5"><button class="action-btn" type="submit">Simpan</button></form>
@@ -647,6 +664,128 @@ let alertAktif = false;
 try { alertAktif = appStorage().getItem(KUNCI_NOTIF) === "1"; } catch (e) {}
 let audioCtx = null;
 
+// =====================================================
+// NOTIFIKASI PUSH: tetap masuk walaupun tab dashboard ditutup.
+// 1. Browser mendaftarkan service worker (sw.js) dan berlangganan push.
+// 2. Alamat langganannya dikirim ke broker sebagai pesan retained
+//    <TOPIK>/push/<id> (tanpa database).
+// 3. Program notifier/ memantau broker dan mengirim push saat pintu lupa
+//    ditutup atau alat offline. Kunci publik notifier diumumkan di <TOPIK>/notifier.
+// =====================================================
+const iPhone = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const modeAplikasi = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
+const halamanWeb = /^https?:$/.test(location.protocol);   // file:// tidak bisa memakai service worker
+const bisaPush = !demoSession && halamanWeb && window.isSecureContext && "serviceWorker" in navigator && "PushManager" in window && bisaNotif;
+const push = {
+  reg: null,       // registrasi service worker
+  sub: null,       // PushSubscription perangkat ini
+  server: null,    // { status: "online"/"offline", vapid } dari <TOPIK>/notifier
+  error: "",
+  terkirim: "",    // langganan yang sudah dikirim ke broker pada koneksi ini
+};
+const KUNCI_PUSH_VAPID = "fridgeguard:push-vapid";
+let sesiMqtt = 0;
+
+const b64urlKeBytes = (s) => {
+  const b = atob(s.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(s.length / 4) * 4, "="));
+  return Uint8Array.from(b, (c) => c.charCodeAt(0));
+};
+const bytesKeB64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+async function idLangganan(endpoint) {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(endpoint));
+  return bytesKeB64url(hash).slice(0, 22);
+}
+function kunciLangganan(sub) {
+  const k = sub.options && sub.options.applicationServerKey;
+  if (k) return bytesKeB64url(k);
+  try { return appStorage().getItem(KUNCI_PUSH_VAPID); } catch (e) { return null; }
+}
+const pushJalan = () => !!(push.sub && push.server && push.server.status === "online");
+
+async function kirimLanggananKeBroker() {
+  if (!push.sub || !client.connected) return;
+  const tanda = sesiMqtt + "|" + push.sub.endpoint;
+  if (push.terkirim === tanda) return;
+  const json = push.sub.toJSON();
+  const id = await idLangganan(json.endpoint);
+  client.publish(TOPIK + "/push/" + id, JSON.stringify({ endpoint: json.endpoint, keys: json.keys, t: Date.now() }), { retain: true, qos: 1 });
+  push.terkirim = tanda;
+}
+
+async function berhentiLangganan() {
+  const sub = push.sub;
+  push.sub = null; push.terkirim = "";
+  if (!sub) return;
+  // payload kosong + retained = hapus langganan dari broker
+  if (client.connected) client.publish(TOPIK + "/push/" + await idLangganan(sub.endpoint), "", { retain: true, qos: 1 });
+  try { await sub.unsubscribe(); } catch (e) {}
+}
+
+async function mulaiLangganan() {
+  const kunci = push.server && push.server.vapid;
+  if (push.sub || !push.reg || !kunci || Notification.permission !== "granted") return;
+  push.sub = await push.reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64urlKeBytes(kunci) });
+  try { appStorage().setItem(KUNCI_PUSH_VAPID, kunci); } catch (e) {}
+}
+
+// Samakan keadaan langganan dengan pilihan pengguna. Dipanggil saat halaman dibuka,
+// saat tersambung ke broker, saat kunci notifier diketahui/berubah, dan saat tombol diklik.
+let antreanPush = Promise.resolve();
+function sinkronPush() {
+  if (!bisaPush) return tampilPush();
+  antreanPush = antreanPush.then(async () => {
+    if (!push.reg) return;
+    push.error = "";
+    const mau = alertAktif && Notification.permission === "granted";
+    const kunci = push.server && push.server.vapid;
+    // matikan langganan kalau alert dimatikan, atau notifier sekarang memakai kunci lain
+    if (push.sub && (!mau || (kunci && kunciLangganan(push.sub) !== kunci))) await berhentiLangganan();
+    if (!mau) return;
+    await mulaiLangganan();
+    await kirimLanggananKeBroker();
+  }).catch((e) => {
+    push.error = e && e.message ? e.message : String(e);
+    console.warn("Push gagal:", e);
+  }).finally(tampilPush);
+}
+
+function tampilPush() {
+  tampilTombolAlert();
+  const server = $("push-server"), alat = $("push-device"), bantuan = $("push-help");
+  if (!server) return;
+  const s = push.server;
+  server.textContent = !s ? "Belum pernah jalan" : s.status === "online" ? "Online" : "Offline (jalankan notifier)";
+  server.className = !s ? "" : s.status === "online" ? "is-good" : "is-warning";
+  let teks, tips = "";
+  if (!bisaPush) {
+    if (demoSession) teks = "Tidak dipakai di mode demo";
+    else if (!halamanWeb) { teks = "Tidak bisa dari file lokal"; tips = "Notifikasi push butuh website HTTPS. Buka dashboard lewat link website (GitHub Pages/Azure), bukan dari file index.html."; }
+    else if (!window.isSecureContext) { teks = "Butuh HTTPS"; tips = "Notifikasi push hanya jalan di alamat https:// (atau localhost)."; }
+    else if (iPhone && !modeAplikasi) { teks = "Perlu dipasang di Layar Utama"; tips = "Di iPhone/iPad (iOS 16.4+): buka di Safari, tekan tombol Share lalu “Add to Home Screen”. Buka FridgeGuard dari ikon itu, lalu klik “Aktifkan alert”."; }
+    else teks = "Browser ini tidak mendukung notifikasi push";
+  } else if (Notification.permission === "denied") {
+    teks = "Notifikasi diblokir"; tips = "Izinkan notifikasi untuk situs ini di pengaturan browser (ikon gembok di samping alamat web), lalu muat ulang halaman.";
+  } else if (!alertAktif) teks = "Belum aktif";
+  else if (push.error) teks = "Gagal berlangganan: " + push.error;
+  else if (push.sub) {
+    teks = "Berlangganan";
+    if (!s || s.status !== "online") tips = "Langganan sudah tersimpan. Push baru terkirim saat program notifier sedang jalan.";
+  } else if (!s) { teks = "Menunggu server notifier"; tips = "Jalankan program notifier dulu (lihat README), nanti perangkat ini otomatis berlangganan."; }
+  else teks = "Menyiapkan langganan…";
+  alat.textContent = teks;
+  alat.className = push.sub ? "is-good" : "";
+  bantuan.textContent = tips;
+  bantuan.hidden = !tips;
+}
+
+if (bisaPush) {
+  navigator.serviceWorker.register("sw.js")
+    .then(() => navigator.serviceWorker.ready)
+    .then(async (reg) => { push.reg = reg; push.sub = await reg.pushManager.getSubscription(); })
+    .catch((e) => { push.error = e.message; console.warn("Service worker gagal:", e); })
+    .finally(sinkronPush);
+}
+
 function tampilTombolAlert() {
   const btn = $("btn-notif");
   btn.classList.remove("is-good", "is-warning", "is-critical");
@@ -654,26 +793,36 @@ function tampilTombolAlert() {
   if (bisaNotif && Notification.permission === "denied") {
     btn.classList.add("is-critical");
     $("txt-notif").textContent = alertAktif ? "Alert aktif (notifikasi diblokir)" : "Notifikasi diblokir browser";
+    btn.title = "Izinkan notifikasi untuk situs ini di pengaturan browser";
   } else if (alertAktif) {
     btn.classList.add("is-good");
-    $("txt-notif").textContent = "Alert aktif";
+    $("txt-notif").textContent = push.sub ? "Alert + push aktif" : "Alert aktif";
+    btn.title = push.sub ? "Notifikasi tetap masuk walaupun tab dashboard ditutup" : "Alert hanya muncul selama dashboard terbuka";
   } else {
     $("txt-notif").textContent = "Aktifkan alert";
+    btn.title = "Dapat notifikasi saat pintu kulkas lupa ditutup";
   }
 }
 
 $("btn-notif").addEventListener("click", async () => {
   alertAktif = !alertAktif;
+  try { appStorage().setItem(KUNCI_NOTIF, alertAktif ? "1" : "0"); } catch (e) {}
   if (alertAktif) {
     // bunyi butuh klik pengguna dulu, jadi AudioContext dibuat di sini
     try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (e) {}
     if (bisaNotif && Notification.permission === "default") {
       try { await Notification.requestPermission(); } catch (e) {}
     }
-    toast("Alert aktif", "Kamu akan dapat alert saat pintu dibuka/ditutup, ada peringatan, atau alat offline.", "is-good");
+    // langsung berlangganan selagi masih dalam klik (Safari mewajibkan ini)
+    try { await mulaiLangganan(); } catch (e) { push.error = e.message; }
+    const pesan = push.sub && push.server && push.server.status === "online"
+      ? "Notifikasi pintu lupa ditutup & alat offline tetap masuk walaupun tab dashboard ditutup."
+      : bisaPush && bisaNotif && Notification.permission === "granted"
+        ? "Alert muncul selama dashboard terbuka. Untuk notifikasi saat tab ditutup, program notifier harus sedang jalan."
+        : "Alert hanya muncul selama dashboard terbuka. Cek menu Perangkat untuk info notifikasi push.";
+    toast("Alert aktif", pesan, "is-good");
   }
-  try { appStorage().setItem(KUNCI_NOTIF, alertAktif ? "1" : "0"); } catch (e) {}
-  tampilTombolAlert();
+  sinkronPush();
 });
 
 function bunyi() {
@@ -704,15 +853,24 @@ function toast(judul, isi, kelas) {
   setTimeout(() => el.remove(), 8000);
 }
 
+// notifikasi sistem dari halaman (lewat service worker kalau ada, supaya jalan juga di Chrome Android)
+function notifSistem(judul, isi, tag) {
+  if (!bisaNotif || Notification.permission !== "granted") return;
+  const opsi = { body: isi, tag, icon: "icon-192.png", badge: "badge-96.png" };
+  if (push.reg) { push.reg.showNotification(judul, opsi).catch(() => {}); return; }
+  try { new Notification(judul, opsi); }
+  catch (e) { /* HP tertentu tidak mendukung notifikasi tanpa service worker; toast tetap muncul */ }
+}
+
 // dipanggil hanya untuk kejadian BARU (bukan pesan retained saat halaman dibuka)
-function alertPerubahan(judul, isi, kelas, penting) {
+// adaPush = notifier juga mengirim push untuk kejadian ini, jadi notifikasi sistem
+// dari halaman dilewati supaya tidak muncul dobel
+function alertPerubahan(judul, isi, kelas, penting, adaPush) {
   if (!alertAktif) return;
   toast(judul, isi, kelas);
   if (penting) bunyi();
-  if (bisaNotif && Notification.permission === "granted") {
-    try { new Notification("FridgeGuard: " + judul, { body: isi, tag: "fridgeguard-" + judul }); }
-    catch (e) { /* HP tertentu tidak mendukung notifikasi tanpa service worker; toast tetap muncul */ }
-  }
+  if (adaPush && pushJalan()) return;
+  notifSistem("FridgeGuard: " + judul, isi, "fridgeguard-" + judul);
 }
 
 $("btn-reset").addEventListener("click", () => {
@@ -941,6 +1099,8 @@ const client = demoSession ? createDemoClient() : mqtt.connect(BROKER_URL, {
 client.on("connect", () => {
   setPill("broker", "is-good", "Terhubung ke broker");
   client.subscribe(TOPIK + "/#");
+  sesiMqtt++;
+  sinkronPush();   // kirim ulang langganan push (jaga-jaga broker kehilangan pesan retained)
 });
 client.on("reconnect", () => setPill("broker", "is-warning", "Menghubungkan ulang…"));
 client.on("offline", () => setPill("broker", "is-critical", "Terputus dari broker"));
@@ -1005,7 +1165,8 @@ client.on("message", (topic, message, packet) => {
       if (!packet.retain) tutupSejak = sekarang;
       const terbuka = riwayat.find((r) => r.tutup === null);
       if (terbuka) terbuka.tutup = new Date(sekarang);
-      if (peristiwa) alertPerubahan("Pintu ditutup", "Pintu kulkas ditutup pukul " + jam(sekarang) + ".", "is-good", false);
+      // kalau sempat ada peringatan, notifier juga mengirim push "pintu sudah ditutup"
+      if (peristiwa) alertPerubahan("Pintu ditutup", "Pintu kulkas ditutup pukul " + jam(sekarang) + ".", "is-good", false, !!(terbuka && terbuka.alarm));
     }
     tampilRiwayat();
     simpan();
@@ -1016,7 +1177,7 @@ client.on("message", (topic, message, packet) => {
     alarm = isi === "ON";
     if (alarm) { const terbuka = riwayat.find((r) => r.tutup === null); if (terbuka) terbuka.alarm = true; }
     if (alarm && !alarmSebelum && !packet.retain) {
-      alertPerubahan("PERINGATAN", "Pintu kulkas terbuka terlalu lama. Segera tutup pintunya!", "is-critical", true);
+      alertPerubahan("PERINGATAN", "Pintu kulkas terbuka terlalu lama. Segera tutup pintunya!", "is-critical", true, true);
     }
     tampilRiwayat();
     simpan();
@@ -1025,10 +1186,21 @@ client.on("message", (topic, message, packet) => {
   else if (topic === TOPIK + "/status") {
     const statusBaru = isi === "offline" ? "offline" : "online";
     if (!packet.retain && statusBaru !== statusAlat) {
-      if (statusBaru === "offline") alertPerubahan("Alat offline", "ESP32 terputus dari broker.", "is-critical", true);
-      else if (statusAlat === "offline") alertPerubahan("Alat online lagi", "ESP32 tersambung kembali.", "is-good", false);
+      if (statusBaru === "offline") alertPerubahan("Alat offline", "ESP32 terputus dari broker.", "is-critical", true, true);
+      else if (statusAlat === "offline") alertPerubahan("Alat online lagi", "ESP32 tersambung kembali.", "is-good", false, true);
     }
     statusAlat = statusBaru;
+  }
+
+  else if (topic === TOPIK + "/notifier") {
+    // info dari program notifier: online/offline + kunci publik VAPID untuk berlangganan push
+    let info = null;
+    try { info = JSON.parse(isi); } catch (e) {}
+    if (info && typeof info.vapid === "string") {
+      const kunciLama = push.server && push.server.vapid;
+      push.server = { status: info.status === "online" ? "online" : "offline", vapid: info.vapid };
+      if (info.vapid !== kunciLama) sinkronPush(); else tampilPush();
+    }
   }
 
   tampilPintu(); tampilAlarm(); tampilAlat();
@@ -1046,7 +1218,7 @@ if (mentah.length) {
   const r = mentah[0];
   tampilSensor(r.suhu, r.lembap, "Tersimpan " + waktuLengkap(r.t), waktuLengkap(r.t));
 }
-tampilTombolAlert();
+tampilPush();
 gambarSemua();
 </script>
 <script>

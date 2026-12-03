@@ -16,3 +16,8 @@ build/
 # Jaga-jaga kalau nanti password WiFi dipisah ke file sendiri
 arduino_secrets.h
 secrets.h
+
+# Notifier: dependency & data lokal (vapid.json berisi kunci RAHASIA)
+node_modules/
+notifier/vapid.json
+notifier/langganan.json

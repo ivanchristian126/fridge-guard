@@ -7,11 +7,14 @@ Sistem IoT untuk memantau suhu, kelembapan, dan pintu kulkas secara real-time. T
 - Mikrokontroler: ESP32
 - Komunikasi: MQTT lewat broker publik HiveMQ (`broker.hivemq.com`)
 - Dashboard: halaman web statis (HTML + JavaScript), di-hosting di Azure Static Web Apps
+- Notifikasi push: program kecil `notifier/` (Node.js) yang mengirim notifikasi ke HP/laptop saat pintu kulkas lupa ditutup, **walaupun tab dashboard sudah ditutup**
 
 ## Alur data
 
 ```
 ESP32 --(MQTT, port 1883)--> broker.hivemq.com --(MQTT over WSS, port 8884)--> Dashboard web (browser)
+                                    |
+                                    +--(MQTT)--> notifier/ --(Web Push)--> notifikasi di HP/laptop
 ```
 
 Dashboard tidak punya backend. Browser pengunjung langsung subscribe ke broker, jadi website tetap bisa dibuka kapan saja. Data muncul saat ESP32 menyala; kalau ESP32 mati, dashboard menampilkan "Alat: offline".
@@ -20,7 +23,7 @@ Data tanpa database:
 
 - **Data terakhir** disimpan oleh broker (pesan retained dari ESP32). Siapa pun yang membuka dashboard langsung melihat pembacaan terakhir beserta jamnya, walaupun ESP32 sedang mati.
 - **Log** (riwayat pintu, 20 data sensor terakhir, grafik 5 menit, jumlah pintu dibuka) disimpan di browser (localStorage), jadi tidak hilang saat halaman di-refresh. Tombol "Hapus riwayat" mengosongkannya.
-- **Alert**: klik "Aktifkan alert" di pojok kanan atas untuk dapat notifikasi saat pintu dibuka/ditutup, ada peringatan, atau alat offline (selama halaman dashboard terbuka).
+- **Alert**: klik "Aktifkan alert" di pojok kanan atas untuk dapat notifikasi saat pintu dibuka/ditutup, ada peringatan, atau alat offline. Selama program `notifier/` jalan, peringatan pintu lupa ditutup dan alat offline **tetap masuk walaupun dashboard ditutup** (lihat bagian [Notifikasi push](#notifikasi-push-tetap-masuk-walaupun-dashboard-ditutup)).
 
 ## Struktur folder
 
@@ -28,6 +31,11 @@ Data tanpa database:
 dashboard/                         Website dashboard (yang di-deploy ke Azure)
   index.html
   mqtt.min.js                      Library MQTT.js (lisensi MIT, lihat mqtt-LICENSE.md)
+  sw.js                            Service worker: menampilkan notifikasi push walau tab ditutup
+  manifest.json, icon-*.png,       Supaya bisa "Add to Home Screen" (wajib untuk push di iPhone)
+  badge-96.png
+notifier/                          Pengirim notifikasi push (Node.js), harus jalan terus
+  notifier.js, package.json
 firmware/
   FridgeGuard_PIO/                 Versi PlatformIO (VS Code): simulasi Wokwi + upload ke alat asli
     platformio.ini, src/main.cpp,  (cara pakai lengkap: firmware/FridgeGuard_PIO/README.md)
@@ -50,6 +58,8 @@ firmware/
 | `fridgeguard/kel-7/pintu` | `TERBUKA` / `TERTUTUP` saat berubah | Ya |
 | `fridgeguard/kel-7/alarm` | `ON` / `OFF` saat berubah | Ya |
 | `fridgeguard/kel-7/status` | `online` / `offline` (offline otomatis lewat Last Will) | Ya |
+| `fridgeguard/kel-7/notifier` | JSON dari notifier: `status` (`online`/`offline`) + `vapid` (kunci publik untuk berlangganan push) | Ya |
+| `fridgeguard/kel-7/push/<id>` | Langganan push satu browser (JSON dari dashboard). Pesan kosong = berhenti berlangganan | Ya |
 
 ## Rangkaian
 
@@ -142,3 +152,117 @@ Setelah itu, setiap push yang mengubah isi `dashboard/` akan otomatis ter-deploy
 ## Membuka dashboard secara lokal
 
 Double-click `dashboard/index.html` (butuh internet untuk konek ke broker). File `mqtt.min.js` harus tetap satu folder dengan `index.html`.
+Notifikasi push tidak bisa dari file lokal; untuk itu buka lewat link website (HTTPS).
+
+## Notifikasi push (tetap masuk walaupun dashboard ditutup)
+
+Tanpa ini, alert hanya muncul selama tab dashboard terbuka. Dengan notifikasi push, HP/laptop tetap
+dapat notifikasi sistem (seperti notif WhatsApp) walaupun tab dashboard sudah ditutup.
+
+Notifikasi yang dikirim:
+
+| Kejadian | Notifikasi |
+|---|---|
+| Pintu terbuka melewati batas (alarm ON dari ESP32) | "Pintu kulkas lupa ditutup!" (tidak hilang sendiri sampai diklik) |
+| Pintu masih terbuka | "Pintu kulkas MASIH terbuka!" tiap 60 detik, maksimal 10 kali |
+| Pintu ditutup setelah ada peringatan | "Pintu kulkas sudah ditutup" (menggantikan notif peringatan) |
+| ESP32 putus / nyala lagi | "FridgeGuard offline" / "FridgeGuard online lagi" |
+
+Batas waktu peringatan mengikuti `BATAS_PINTU_TERBUKA` di firmware ESP32 (sekarang 5 detik, cocok untuk
+demo). Kalau dipakai beneran, naikkan misalnya ke 60 detik supaya tidak ada notif tiap ambil barang.
+
+### Cara kerjanya
+
+```
+ESP32 --> broker --> notifier/ (jalan terus) --(Web Push)--> layanan push browser --> HP/laptop
+                        ^                                    (Google/Mozilla/Apple/Microsoft)
+dashboard --(langganan, retained)--+
+```
+
+1. Di dashboard, klik **Aktifkan alert**. Browser mendaftarkan `sw.js` (service worker) dan
+   berlangganan push. Alamat langganannya dikirim ke broker sebagai pesan retained
+   `fridgeguard/kel-7/push/<id>`, jadi **tetap tanpa database**.
+2. `notifier/` subscribe ke broker yang sama. Saat ESP32 mengirim alarm, notifier mengirim push ke
+   semua browser yang berlangganan.
+3. Service worker di browser menampilkan notifikasinya walaupun tab dashboard sudah ditutup.
+   Klik notifikasinya untuk membuka dashboard.
+
+Status semuanya bisa dilihat di menu **Perangkat & Simulasi > Notifikasi push** di dashboard.
+
+### Langkah 1: jalankan notifier
+
+Butuh [Node.js](https://nodejs.org) versi 20 atau lebih baru (cek dengan `node -v`).
+
+```
+cd notifier
+npm install
+npm start
+```
+
+Kalau berhasil, muncul `Terhubung ke broker ...` dan `Memantau fridgeguard/kel-7/#`. Biarkan terminal
+ini tetap terbuka: **notifikasi hanya terkirim selama notifier jalan**. Halaman status ada di
+http://localhost:8080.
+
+Saat pertama jalan, notifier membuat `notifier/vapid.json` berisi kunci pengirim push. File ini
+**rahasia**, sudah masuk `.gitignore`, jangan di-commit. Kalau file ini hilang/diganti, browser yang
+sudah berlangganan otomatis berlangganan ulang saat dashboard dibuka lagi.
+
+Jalankan **satu notifier saja** (di laptop atau di server, jangan dua-duanya), supaya notif tidak dobel.
+
+### Langkah 2: aktifkan di HP/laptop
+
+Buka dashboard lewat link website (HTTPS), lalu klik **Aktifkan alert** dan izinkan notifikasi.
+Kalau notifier sedang jalan, langsung masuk notif "Notifikasi FridgeGuard aktif" sebagai tanda berhasil.
+Tombolnya berubah jadi **Alert + push aktif**.
+
+- **Android** (Chrome/Edge/Samsung Internet): notif tetap masuk walaupun Chrome ditutup dan layar terkunci.
+- **Laptop** (Chrome/Edge/Firefox): semua tab boleh ditutup, tapi browsernya harus masih jalan. Chrome/Edge
+  di Windows biasanya tetap jalan di background (pengaturan "Continue running background apps").
+- **iPhone/iPad** (iOS 16.4+): buka dashboard di Safari, tekan **Share > Add to Home Screen**, buka
+  FridgeGuard dari ikon di Layar Utama, baru klik **Aktifkan alert**.
+
+Untuk mematikan, klik tombolnya lagi (langganan perangkat itu dihapus dari broker).
+
+### Supaya notifier jalan 24 jam (opsional, Azure App Service)
+
+Notifier di laptop cukup untuk demo, tapi mati saat laptop dimatikan/sleep. Supaya jalan terus, deploy
+folder `notifier/` ke Azure App Service:
+
+1. Azure Portal, **Create a resource > Web App**. Publish: **Code**, Runtime stack: **Node 22 LTS**
+   (atau lebih baru), OS: **Linux**, Region: **Southeast Asia**.
+2. Pricing plan pilih **Basic B1** atau lebih tinggi. Plan **Free F1 tidak cocok**: app dimatikan otomatis
+   setelah sekitar 20 menit tanpa request, jadi notifier ikut mati. Fitur "Always On" baru ada mulai Basic.
+3. Setelah jadi, buka **Settings > Environment variables** (App settings), tambahkan:
+   - `VAPID_PUBLIC_KEY` dan `VAPID_PRIVATE_KEY`: salin dari `notifier/vapid.json` di laptop
+     (supaya langganan yang sudah ada tetap berlaku)
+   - `DATA_DIR` = `/home/data`
+   - `SCM_DO_BUILD_DURING_DEPLOYMENT` = `true` (supaya Azure menjalankan `npm install`)
+4. **Settings > Configuration > General settings**: nyalakan **Always On**, simpan.
+5. Deploy: di VS Code install extension **Azure App Service**, klik kanan folder `notifier`,
+   pilih **Deploy to Web App...**, pilih app tadi.
+6. Buka `https://<nama-app>.azurewebsites.net`. Kalau muncul JSON dengan `"broker": "terhubung"`,
+   notifier sudah jalan. Matikan notifier di laptop.
+
+### Pengaturan notifier (environment variable, semuanya opsional)
+
+| Nama | Default | Fungsi |
+|---|---|---|
+| `BROKER_URL` | `wss://broker.hivemq.com:8884/mqtt` | Alamat broker |
+| `TOPIK` | `fridgeguard/kel-7` | Harus sama dengan ESP32 & dashboard |
+| `PENGINGAT_DETIK` | `60` | Jarak antar pengingat selama pintu masih terbuka (`0` = tanpa pengingat) |
+| `MAKS_PENGINGAT` | `10` | Jumlah maksimal pengingat per kejadian |
+| `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` | dari `vapid.json` | Kunci pengirim push |
+| `DATA_DIR` | folder `notifier/` | Tempat `vapid.json` & `langganan.json` (cadangan daftar langganan) |
+| `PORT` | `8080` | Port halaman status |
+
+### Kalau notif tidak masuk
+
+- Menu **Perangkat > Notifikasi push** di dashboard menunjukkan masalahnya: server notifier offline,
+  notifikasi diblokir browser, belum dipasang di Layar Utama (iPhone), atau dibuka dari file lokal.
+- Notifikasi diblokir: klik ikon gembok di samping alamat web > izinkan Notifications, lalu muat ulang.
+- Cek log notifier: harus ada `Push "..." terkirim ke 1/1 perangkat` saat alarm.
+- Windows: pastikan Focus assist / Do not disturb mati. Android: pastikan notifikasi Chrome tidak dimatikan.
+
+Catatan keamanan: broker HiveMQ publik bisa dibaca dan ditulis siapa saja. Notifier hanya mau mengirim ke
+layanan push resmi browser (Google, Mozilla, Apple, Microsoft) dan push dienkripsi, tapi untuk tugas
+kuliah ini tetap jangan kirim data sensitif.
