@@ -1,0 +1,82 @@
+# Deploy folder notifier/ ke Azure App Service setiap ada perubahan di notifier/.
+#
+# Butuh (diisi saat deploy, lihat docs/deploy-azure.md):
+#   - Secret   AZURE_NOTIFIER_PUBLISH_PROFILE : isi file publish profile dari Azure
+#   - Variable AZURE_NOTIFIER_APP_NAME        : nama Web App di Azure (kalau tidak diisi: fridgeguard-notifier-kel7)
+#
+# Selama secret belum diisi, workflow ini TIDAK gagal: hanya menulis catatan
+# "notifier belum di-deploy" lalu selesai.
+
+name: Deploy notifier ke Azure App Service
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "notifier/**"
+      - ".github/workflows/azure-notifier.yml"
+  workflow_dispatch: # bisa dijalankan manual dari tab Actions
+
+permissions:
+  contents: read
+
+concurrency:
+  group: azure-notifier
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    name: Deploy
+    env:
+      APP_NAME: ${{ vars.AZURE_NOTIFIER_APP_NAME || 'fridgeguard-notifier-kel7' }}
+      PUBLISH_PROFILE: ${{ secrets.AZURE_NOTIFIER_PUBLISH_PROFILE }}
+    steps:
+      - name: Cek pengaturan Azure
+        id: cek
+        run: |
+          if [ -z "$PUBLISH_PROFILE" ]; then
+            echo "::notice title=Notifier belum di-deploy::Secret AZURE_NOTIFIER_PUBLISH_PROFILE belum diisi. Ikuti docs/deploy-azure.md bagian B."
+            echo "siap=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Deploy ke Web App: $APP_NAME"
+            echo "siap=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.cek.outputs.siap == 'true'
+
+      - name: Siapkan Node.js 22
+        if: steps.cek.outputs.siap == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: notifier/package-lock.json
+
+      - name: Install dependency notifier
+        if: steps.cek.outputs.siap == 'true'
+        working-directory: notifier
+        run: npm ci --omit=dev --no-audit --no-fund
+
+      - name: Upload ke Azure App Service
+        id: deploy
+        if: steps.cek.outputs.siap == 'true'
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ env.APP_NAME }}
+          publish-profile: ${{ secrets.AZURE_NOTIFIER_PUBLISH_PROFILE }}
+          package: notifier
+
+      - name: Cek notifier hidup
+        if: steps.cek.outputs.siap == 'true'
+        env:
+          WEBAPP_URL: ${{ steps.deploy.outputs.webapp-url }}
+        run: |
+          URL="${WEBAPP_URL:-https://${APP_NAME}.azurewebsites.net}"
+          URL="${URL%/}/health"
+          for i in $(seq 1 12); do
+            if curl -fsS "$URL"; then echo; echo "Notifier di Azure sudah jalan: $URL"; exit 0; fi
+            echo "Menunggu notifier menyala ($i/12)..."; sleep 10
+          done
+          echo "::warning title=Notifier belum menjawab::$URL belum bisa dibuka. Cek Log stream di Azure Portal."

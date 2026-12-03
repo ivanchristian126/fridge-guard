@@ -1,6 +1,10 @@
-# Deploy folder dashboard/ ke Azure Static Web Apps setiap ada push ke branch main/master.
-# Butuh 1 secret di GitHub: AZURE_STATIC_WEB_APPS_API_TOKEN (deployment token dari Azure).
-# Cara dapat token & pasang secret: lihat README.md bagian "Deploy ke Azure".
+# Deploy folder dashboard/ ke Azure Static Web Apps setiap ada perubahan di dashboard/.
+#
+# Butuh (diisi saat deploy, lihat docs/deploy-azure.md bagian A):
+#   - Secret AZURE_STATIC_WEB_APPS_API_TOKEN : deployment token dari Azure Static Web App
+#
+# Selama secret belum diisi, workflow ini TIDAK gagal: hanya menulis catatan
+# "dashboard belum di-deploy ke Azure" lalu selesai. (GitHub Pages tetap jalan.)
 
 name: Deploy dashboard ke Azure Static Web Apps
 
@@ -12,14 +16,31 @@ on:
       - ".github/workflows/azure-static-web-apps.yml"
   workflow_dispatch: # bisa dijalankan manual dari tab Actions
 
+permissions:
+  contents: read
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
     name: Deploy
+    env:
+      SWA_TOKEN: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
     steps:
+      - name: Cek pengaturan Azure
+        id: cek
+        run: |
+          if [ -z "$SWA_TOKEN" ]; then
+            echo "::notice title=Dashboard belum di-deploy ke Azure::Secret AZURE_STATIC_WEB_APPS_API_TOKEN belum diisi. Ikuti docs/deploy-azure.md bagian A."
+            echo "siap=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "siap=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.cek.outputs.siap == 'true'
 
       - name: Upload dashboard ke Azure Static Web Apps
+        if: steps.cek.outputs.siap == 'true'
         uses: Azure/static-web-apps-deploy@v1
         with:
           azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}

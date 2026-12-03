@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FridgeGuard Dashboard</title>
 <link rel="manifest" href="manifest.json">
-<link rel="icon" type="image/png" href="icon-192.png">
-<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
 <meta name="theme-color" content="#0b1825">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <style>
@@ -275,6 +275,9 @@
   #push-help { margin-top: 14px; }
   #push-card dd.is-good { color: var(--good); }
   #push-card dd.is-warning { color: var(--warning); }
+  .push-actions { margin-top: 16px; }
+  #push-windows { margin-top: 12px; line-height: 1.5; }
+  #push-windows b { color: var(--text); font-weight: 600; }
   body:has(.demo-frame) { overflow: hidden; }
   .section-head { flex-wrap: wrap; }
   .mobile-brand { display: none; }
@@ -487,6 +490,11 @@
           <dt>Perangkat ini</dt><dd id="push-device">&ndash;</dd>
         </dl>
         <p class="note" id="push-help" hidden></p>
+        <div class="actions push-actions">
+          <button type="button" class="action-btn" id="btn-tes-lokal">Tes notifikasi di perangkat ini</button>
+          <button type="button" class="action-btn" id="btn-tes-push" hidden>Tes push dari server</button>
+        </div>
+        <p class="note" id="push-windows" hidden>Notifikasi tidak muncul di Windows? Buka <b>Settings &gt; System &gt; Notifications</b>: pastikan <b>Notifications</b> dan <b>Google Chrome</b> (atau Microsoft Edge) menyala, centang <b>Play a sound</b>, dan <b>Do not disturb</b> mati. Notifikasi yang tertahan bisa dilihat di notification center (<b>Win + N</b>).</p>
       </article>
       <div class="settings-grid">
         <article class="card"><h2>Peringatan pintu terbuka</h2><p class="note">Atur batas peringatan visual di browser ini. Alarm LED mengikuti pengaturan ESP32.</p>
@@ -505,7 +513,7 @@
   </main>
 </div>
 
-<script src="mqtt.min.js"></script>
+<script src="lib/mqtt.min.js"></script>
 <script>
 // Simulasi berjalan di dokumen terpisah dengan data dan penyimpanan sementara.
 const demoSession = window.parent !== window && window.name === "fridgeguard-offline-demo";
@@ -702,6 +710,21 @@ function kunciLangganan(sub) {
 }
 const pushJalan = () => !!(push.sub && push.server && push.server.status === "online");
 
+// Notifier bisa lebih dari satu (misalnya Azure + laptop). Yang mengirim push = yang online
+// dengan prioritas tertinggi (sama dengan aturan di notifier.js); kuncinya dipakai untuk berlangganan.
+const daftarNotifier = new Map();   // id -> { id, online, vapid, prioritas, sejak, lokasi }
+function perbaruiServerPush() {
+  const semua = [...daftarNotifier.values()];
+  const online = semua.filter((n) => n.online)
+    .sort((a, b) => (b.prioritas - a.prioritas) || (a.sejak - b.sejak) || (a.id < b.id ? -1 : 1));
+  const terakhir = semua.slice().sort((a, b) => b.sejak - a.sejak)[0];
+  const kunciLama = push.server && push.server.vapid;
+  if (online.length) push.server = { status: "online", vapid: online[0].vapid, aktif: online[0], cadangan: online.length - 1 };
+  else if (terakhir) push.server = { status: "offline", vapid: terakhir.vapid };
+  else push.server = kunciLama ? { status: "offline", vapid: kunciLama } : null;
+  if (push.server && push.server.vapid !== kunciLama) sinkronPush(); else tampilPush();
+}
+
 async function kirimLanggananKeBroker() {
   if (!push.sub || !client.connected) return;
   const tanda = sesiMqtt + "|" + push.sub.endpoint;
@@ -736,6 +759,9 @@ function sinkronPush() {
   antreanPush = antreanPush.then(async () => {
     if (!push.reg) return;
     push.error = "";
+    // baca ulang dari browser: tab dashboard lain bisa saja sudah mengubahnya
+    try { alertAktif = appStorage().getItem(KUNCI_NOTIF) === "1"; } catch (e) {}
+    push.sub = await push.reg.pushManager.getSubscription();
     const mau = alertAktif && Notification.permission === "granted";
     const kunci = push.server && push.server.vapid;
     // matikan langganan kalau alert dimatikan, atau notifier sekarang memakai kunci lain
@@ -754,7 +780,8 @@ function tampilPush() {
   const server = $("push-server"), alat = $("push-device"), bantuan = $("push-help");
   if (!server) return;
   const s = push.server;
-  server.textContent = !s ? "Belum pernah jalan" : s.status === "online" ? "Online" : "Offline (jalankan notifier)";
+  server.textContent = !s ? "Belum pernah jalan" : s.status !== "online" ? "Offline (jalankan notifier)"
+    : "Online" + (s.aktif.lokasi === "azure" ? " (Azure)" : s.aktif.lokasi === "laptop" ? " (laptop)" : "") + (s.cadangan ? " + " + s.cadangan + " cadangan" : "");
   server.className = !s ? "" : s.status === "online" ? "is-good" : "is-warning";
   let teks, tips = "";
   if (!bisaPush) {
@@ -776,7 +803,47 @@ function tampilPush() {
   alat.className = push.sub ? "is-good" : "";
   bantuan.textContent = tips;
   bantuan.hidden = !tips;
+  $("btn-tes-push").hidden = !pushJalan();
+  $("btn-tes-lokal").hidden = demoSession || !bisaNotif;
+  $("push-windows").hidden = demoSession || !/Windows/.test(navigator.userAgent);
 }
+
+// Bunyi alert butuh izin dari interaksi pengguna; siapkan di klik/ketik pertama mana saja di halaman
+function siapkanAudio() {
+  try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); if (audioCtx.state !== "running") audioCtx.resume(); } catch (e) {}
+}
+document.addEventListener("pointerdown", siapkanAudio, { passive: true });
+document.addEventListener("keydown", siapkanAudio);
+
+// Tombol alert ditekan di tab dashboard lain: samakan tampilan tab ini
+window.addEventListener("storage", (e) => {
+  if (e.key !== KUNCI_NOTIF) return;
+  alertAktif = e.newValue === "1";
+  if (push.reg) setTimeout(() => push.reg.pushManager.getSubscription().then((s) => { push.sub = s; tampilPush(); }), 1500);
+  tampilPush();
+});
+
+// Tes 1: notifikasi langsung dari browser ini (tanpa server). Kalau ini tidak muncul,
+// yang memblokir adalah pengaturan browser/Windows, bukan notifier.
+$("btn-tes-lokal").addEventListener("click", async () => {
+  siapkanAudio(); bunyi();
+  if (!bisaNotif) return toast("Tidak didukung", "Browser ini tidak mendukung notifikasi sistem.", "is-critical");
+  if (Notification.permission === "default") { try { await Notification.requestPermission(); } catch (e) {} }
+  if (Notification.permission !== "granted") {
+    tampilPush();
+    return toast("Notifikasi diblokir", "Izinkan notifikasi untuk situs ini (ikon gembok di samping alamat web), lalu muat ulang.", "is-critical");
+  }
+  notifSistem("FridgeGuard: tes notifikasi", "Kalau ini muncul di pojok layar, browser dan sistem sudah mengizinkan notifikasi.", "fridgeguard-tes");
+  toast("Tes notifikasi dikirim", "Harus muncul notifikasi di pojok layar. Kalau tidak ada, berarti diblokir pengaturan notifikasi sistem.", "is-good");
+});
+
+// Tes 2: minta notifier mengirim push ke perangkat ini saja (jalur lengkap lewat Google/Mozilla/Apple)
+$("btn-tes-push").addEventListener("click", async () => {
+  siapkanAudio();
+  if (!push.sub || !client.connected) return;
+  client.publish(TOPIK + "/push-tes", await idLangganan(push.sub.endpoint));
+  toast("Tes push diminta", "Notifikasi dari server harus muncul dalam beberapa detik.", "is-good");
+});
 
 if (bisaPush) {
   navigator.serviceWorker.register("sw.js")
@@ -856,7 +923,7 @@ function toast(judul, isi, kelas) {
 // notifikasi sistem dari halaman (lewat service worker kalau ada, supaya jalan juga di Chrome Android)
 function notifSistem(judul, isi, tag) {
   if (!bisaNotif || Notification.permission !== "granted") return;
-  const opsi = { body: isi, tag, icon: "icon-192.png", badge: "badge-96.png" };
+  const opsi = { body: isi, tag, icon: "icons/icon-192.png", badge: "icons/badge-96.png" };
   if (push.reg) { push.reg.showNotification(judul, opsi).catch(() => {}); return; }
   try { new Notification(judul, opsi); }
   catch (e) { /* HP tertentu tidak mendukung notifikasi tanpa service worker; toast tetap muncul */ }
@@ -1192,15 +1259,18 @@ client.on("message", (topic, message, packet) => {
     statusAlat = statusBaru;
   }
 
-  else if (topic === TOPIK + "/notifier") {
-    // info dari program notifier: online/offline + kunci publik VAPID untuk berlangganan push
+  else if (topic === TOPIK + "/notifier" || topic.startsWith(TOPIK + "/notifier/")) {
+    // info dari program notifier (bisa lebih dari satu: Azure & laptop):
+    // online/offline + kunci publik VAPID untuk berlangganan push.
+    // <TOPIK>/notifier (tanpa id) = notifier versi lama.
+    const id = topic === TOPIK + "/notifier" ? "notifier-lama" : topic.slice((TOPIK + "/notifier/").length);
     let info = null;
     try { info = JSON.parse(isi); } catch (e) {}
     if (info && typeof info.vapid === "string") {
-      const kunciLama = push.server && push.server.vapid;
-      push.server = { status: info.status === "online" ? "online" : "offline", vapid: info.vapid };
-      if (info.vapid !== kunciLama) sinkronPush(); else tampilPush();
-    }
+      daftarNotifier.set(id, { id, online: info.status === "online", vapid: info.vapid,
+        prioritas: Number(info.prioritas) || 0, sejak: Number(info.sejak) || 0, lokasi: info.lokasi || "" });
+    } else daftarNotifier.delete(id);
+    perbaruiServerPush();
   }
 
   tampilPintu(); tampilAlarm(); tampilAlat();
@@ -1208,6 +1278,11 @@ client.on("message", (topic, message, packet) => {
 
 // update detik "terbuka ..." dan status alat tiap detik
 setInterval(() => { tampilPintu(); tampilAlarm(); tampilAlat(); if (riwayat.some((r) => !r.tutup)) tampilRiwayat(); }, 1000);
+
+// selama peringatan masih aktif dan dashboard terbuka: bunyi lagi tiap 10 detik sampai pintu ditutup
+setInterval(() => {
+  if (alertAktif && alarm && pintu === "TERBUKA" && statusAlat !== "offline" && !document.querySelector(".demo-frame")) bunyi();
+}, 10000);
 
 // tampilkan data yang tersimpan di browser dulu, sambil menunggu broker
 muatSimpanan();

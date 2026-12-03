@@ -16,8 +16,8 @@ self.addEventListener("push", (event) => {
   const title = data.title || "FridgeGuard";
   const options = {
     body: data.body || "Ada kabar baru dari kulkas.",
-    icon: "icon-192.png",
-    badge: "badge-96.png",
+    icon: "icons/icon-192.png",
+    badge: "icons/badge-96.png",
     tag: data.tag || "fridgeguard",
     renotify: true,                       // bunyi/getar lagi walau menggantikan notifikasi sebelumnya
     requireInteraction: !!data.penting,   // peringatan tidak hilang sendiri sampai diklik/ditutup
@@ -25,7 +25,14 @@ self.addEventListener("push", (event) => {
     timestamp: data.ts || Date.now(),
     data: { url: data.url || "./#dashboard" },
   };
-  event.waitUntil(self.registration.showNotification(title, options));
+  event.waitUntil((async () => {
+    // pintu sudah ditutup: bersihkan semua tumpukan notifikasi pengingat pintu
+    if (data.tutupSemua) {
+      const lama = await self.registration.getNotifications();
+      lama.filter((n) => (n.tag || "").startsWith("fridgeguard-pintu")).forEach((n) => n.close());
+    }
+    await self.registration.showNotification(title, options);
+  })());
 });
 
 // Klik notifikasi: buka dashboard (atau pindah ke tab dashboard yang sudah terbuka)

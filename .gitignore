@@ -17,7 +17,10 @@ build/
 arduino_secrets.h
 secrets.h
 
-# Notifier: dependency & data lokal (vapid.json berisi kunci RAHASIA)
+# Notifier: dependency & data lokal (data/vapid.json berisi kunci RAHASIA)
 node_modules/
+notifier/data/
+# file versi lama (sebelum dipindah ke notifier/data/)
 notifier/vapid.json
 notifier/langganan.json
+notifier/notifier.log
