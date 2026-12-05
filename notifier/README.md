@@ -48,7 +48,7 @@ Buka http://localhost:8765 (di Azure: `https://<nama-app>.azurewebsites.net`). I
 - `peran`: `aktif (mengirim push)` atau `cadangan`
 - `broker`: `terhubung` / `terputus`
 - `perangkat_berlangganan`: jumlah HP/laptop yang sudah menekan "Aktifkan alert"
-- `pintu`, `alarm`, `alat`: keadaan terakhir dari ESP32
+- `pintu`, `alarm`, `suhu_turun`, `alat`: keadaan terakhir dari ESP32
 
 ## Folder data
 

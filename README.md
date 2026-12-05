@@ -25,6 +25,8 @@ Tugas mata kuliah Embedded System.
 - Grafik suhu & kelembapan 5 menit terakhir, zona suhu ideal 25-35 °C
 - Riwayat buka-tutup pintu dan statistik harian (tersimpan di browser, tanpa database)
 - Peringatan kalau pintu terbuka terlalu lama: LED di alat berkedip, banner di dashboard
+- Peringatan kalau suhu di sekitar kulkas turun terus padahal pintu tertutup (kemungkinan udara dingin
+  bocor): LED biru di alat berkedip pelan, banner kuning di dashboard, dan notifikasi push
 - **Notifikasi push**: peringatan masuk ke HP/laptop walaupun tab dashboard ditutup, diulang tiap
   10 detik sampai pintu ditutup
 - Bisa dipasang seperti aplikasi ("Add to Home Screen") di HP
@@ -83,6 +85,8 @@ ESP32 --(MQTT)--> broker.hivemq.com --(MQTT over WSS)--> Dashboard di browser
 | Pintu terbuka melewati batas (alarm ON dari ESP32) | "Pintu kulkas lupa ditutup!" |
 | Pintu masih terbuka | "Pintu kulkas MASIH terbuka!" tiap 10 detik sampai pintu ditutup (sengaja menumpuk supaya tidak diabaikan) |
 | Pintu ditutup setelah ada peringatan | "Pintu kulkas sudah ditutup" (semua tumpukan peringatan otomatis dihapus) |
+| Suhu turun terus padahal pintu tertutup (suhu_alarm ON dari ESP32) | "Suhu kulkas turun terus!" |
+| Suhu naik lagi (suhu_alarm OFF) | "Suhu kulkas kembali normal" |
 | ESP32 putus / nyala lagi | "FridgeGuard offline" / "FridgeGuard online lagi" |
 
 Batas waktu peringatan mengikuti `BATAS_PINTU_TERBUKA` di firmware (sekarang 5 detik, cocok untuk demo).
@@ -93,9 +97,10 @@ Semua topik diawali `fridgeguard/kel-7` (harus sama di firmware, dashboard, dan 
 
 | Topik | Isi | Dikirim oleh | Retained |
 |---|---|---|---|
-| `.../data` | JSON tiap 1 detik: `suhu`, `lembap`, `pintu`, `alarm`, `buka_detik`, `uptime`, `ts` | ESP32 | Ya |
+| `.../data` | JSON tiap 1 detik: `suhu`, `lembap`, `pintu`, `alarm`, `suhu_turun`, `turun_dari`, `buka_detik`, `uptime`, `ts` | ESP32 | Ya |
 | `.../pintu` | `TERBUKA` / `TERTUTUP` saat berubah | ESP32 | Ya |
 | `.../alarm` | `ON` / `OFF` saat berubah | ESP32 | Ya |
+| `.../suhu_alarm` | `ON` / `OFF` saat peringatan suhu turun terus berubah | ESP32 | Ya |
 | `.../status` | `online` / `offline` (offline otomatis lewat Last Will) | ESP32 | Ya |
 | `.../notifier/<id>` | JSON status notifier: `status`, `prioritas`, `vapid` (kunci publik push) | Notifier | Ya |
 | `.../push/<id>` | Langganan push satu browser. Pesan kosong = berhenti berlangganan | Dashboard | Ya |

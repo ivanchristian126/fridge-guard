@@ -6,7 +6,8 @@
 // 2. Mengumpulkan "langganan push" dari browser yang menekan "Aktifkan alert"
 //    di dashboard. Langganan disimpan sebagai pesan retained di broker
 //    (<TOPIK>/push/<id>), jadi tetap TANPA database.
-// 3. Kalau pintu kulkas lupa ditutup (alarm ON dari ESP32) atau alat offline,
+// 3. Kalau pintu kulkas lupa ditutup (alarm ON dari ESP32), suhu turun terus padahal
+//    pintu tertutup (suhu_alarm ON dari ESP32), atau alat offline,
 //    kirim notifikasi push ke semua browser yang berlangganan. Notifikasi tetap
 //    masuk walaupun tab dashboard sudah ditutup.
 //
@@ -261,6 +262,8 @@ const st = {
   bukaSejak: null,      // waktu pintu mulai terbuka (ms)
   dataAt: 0,            // waktu data terakhir diterima
   adaPeringatan: false, // pintu yang sedang/terakhir terbuka sempat memicu peringatan
+  suhuTurun: false,     // ESP32 mendeteksi suhu turun terus saat pintu tertutup
+  suhu: null,           // suhu terakhir (°C)
   pengingatKe: 0,
   timer: null,
 };
@@ -291,6 +294,7 @@ function prosesPesan(sub, isi, baru, retained) {
     try { d = JSON.parse(isi); } catch { return; }
     if (retained) return;   // data simpanan bisa sudah lama
     st.dataAt = Date.now();
+    if (typeof d.suhu === "number") st.suhu = d.suhu;
     if (d.pintu === "TERBUKA" && typeof d.buka_detik === "number") st.bukaSejak = Date.now() - d.buka_detik * 1000;
   }
 
@@ -325,6 +329,21 @@ function prosesPesan(sub, isi, baru, retained) {
       mulaiPengingat();
     }
     if (!on) hentikanPengingat();
+  }
+
+  else if (sub === "suhu_alarm") {
+    const on = isi === "ON";
+    const berubah = baru && on !== st.suhuTurun;
+    st.suhuTurun = on;
+    if (!berubah) return;
+    log("Suhu turun terus:", on ? "ON" : "OFF");
+    const kini = st.suhu === null ? "" : ` Sekarang ${st.suhu.toFixed(1).replace(".", ",")} °C.`;
+    if (on) {
+      kirimSemua(pesan("suhu", "Suhu kulkas turun terus!",
+        `Suhu di sekitar kulkas terus turun padahal pintu tertutup.${kini} Cek apakah pintu tertutup rapat atau karet pintunya bocor.`, { penting: true }));
+    } else {
+      kirimSemua(pesan("suhu", "Suhu kulkas kembali normal", `Suhu di sekitar kulkas sudah naik lagi.${kini}`, { urgency: "normal" }));
+    }
   }
 
   else if (sub === "status") {
@@ -411,7 +430,7 @@ const server = http.createServer((req, res) => {
     topik: TOPIK,
     perangkat_berlangganan: langganan.size,
     notifier_lain: [...notifierLain.keys()],
-    pintu: st.pintu, alarm: st.alarm, alat: st.alat,
+    pintu: st.pintu, alarm: st.alarm, suhu_turun: st.suhuTurun, alat: st.alat,
     berjalan_sejak: new Date(mulai).toISOString(),
   }, null, 2));
 });

@@ -73,6 +73,7 @@
   .updated .icon { width: 14px; }
   #last-data { color: var(--text); }
   .banner { background: #452c35; border-radius: 18px; padding: 14px 18px; display: flex; gap: 12px; align-items: center; }
+  .banner.is-warning { background: #44372a; }
   [hidden] { display: none !important; }
   .card {
     min-width: 0; border-radius: 24px; background: var(--glass); backdrop-filter: blur(14px);
@@ -352,6 +353,10 @@
       <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 21h20L12 3z" fill="var(--critical)"/><rect x="11" y="9" width="2" height="6" rx="1" fill="#fff"/><rect x="11" y="16.5" width="2" height="2" rx="1" fill="#fff"/></svg>
       <div><strong>Peringatan:</strong> pintu kulkas sudah terbuka <b id="alarm-detik">0</b> detik. Segera tutup pintunya.</div>
     </div>
+    <div class="banner is-warning" id="suhu-banner" role="alert" hidden>
+      <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 21h20L12 3z" fill="var(--warning)"/><rect x="11" y="9" width="2" height="6" rx="1" fill="#44372a"/><rect x="11" y="16.5" width="2" height="2" rx="1" fill="#44372a"/></svg>
+      <div><strong>Suhu turun terus:</strong> <span id="suhu-banner-teks">suhu di sekitar kulkas terus turun</span> padahal pintu tertutup. Kemungkinan ada udara dingin bocor, cek apakah pintu sudah tertutup rapat dan karet pintunya tidak rusak.</div>
+    </div>
 
     <section id="view-dashboard" class="view" aria-label="Dashboard">
     <section class="bento" aria-label="Kondisi kulkas">
@@ -539,23 +544,31 @@ function createDemoClient() {
   // Saat pintu dibuka, udara dingin dari dalam kulkas mengenai sensor: suhu langsung turun
   // (sekitar 30 -> 28 -> 25 °C) dan kelembapan relatif naik sedikit. Setelah pintu ditutup,
   // suhu pelan-pelan kembali ke suhu ruangan.
-  const SIKLUS = 40;          // panjang satu siklus demo (detik)
+  // Lalu pintu tertutup tapi tidak rapat: udara dingin bocor, suhu turun terus padahal pintu
+  // "tertutup", dan ESP32 mengirim peringatan suhu turun terus (<TOPIK>/suhu_alarm).
+  const SIKLUS = 100;         // panjang satu siklus demo (detik)
   const BUKA_MULAI = 8;       // pintu dibuka di detik ke-8 tiap siklus
   const BUKA_LAMA = 15;       // pintu terbuka selama 15 detik (peringatan muncul setelah batas)
   const SUHU_DINGIN = 24.3;   // suhu terendah yang terbaca sensor saat kena udara dingin kulkas
+  const BOCOR_MULAI = 55;     // detik ke-55: pintu tertutup tapi udara dingin bocor
+  const BOCOR_LAMA = 30;      // bocor selama 30 detik, lalu pintu dirapatkan
+  const SUHU_BOCOR = 27.2;    // suhu yang dituju saat bocor
+  const phaseOf = second => ((second % SIKLUS) + SIKLUS) % SIKLUS;
   const doorAt = second => {
-    const phase = ((second % SIKLUS) + SIKLUS) % SIKLUS;
+    const phase = phaseOf(second);
     const opened = phase >= BUKA_MULAI && phase < BUKA_MULAI + BUKA_LAMA;
     return { opened, elapsed: opened ? phase - BUKA_MULAI : 0 };
   };
+  const bocorAt = second => phaseOf(second) >= BOCOR_MULAI && phaseOf(second) < BOCOR_MULAI + BOCOR_LAMA;
   const suhuRuangan = second => 30.2 + .35 * Math.sin(second / 47);   // suhu ruangan, naik-turun pelan
   const sim = { second: -100, suhu: suhuRuangan(-100) };
   function step() {
     sim.second++;
     const { opened } = doorAt(sim.second);
-    const target = opened ? SUHU_DINGIN : suhuRuangan(sim.second);
-    // pintu terbuka: turun cepat; pintu tertutup: naik lagi lebih pelan
-    sim.suhu += (target - sim.suhu) * (opened ? .22 : .14);
+    const bocor = !opened && bocorAt(sim.second);
+    const target = opened ? SUHU_DINGIN : bocor ? SUHU_BOCOR : suhuRuangan(sim.second);
+    // pintu terbuka: turun cepat; bocor: turun pelan; pintu tertutup rapat: naik lagi
+    sim.suhu += (target - sim.suhu) * (opened ? .22 : bocor ? .07 : .14);
   }
   const sample = second => {
     while (sim.second < second) step();
@@ -582,17 +595,48 @@ function createDemoClient() {
   demoMemory.set(KUNCI_SIMPAN, JSON.stringify({
     titik: samples, mentah: [], riwayat: history, jumlahBuka: history.length
   }));
-  let previousDoor, previousAlarm;
+  // Deteksi suhu turun terus, sama dengan cekSuhuTurun() di main.cpp:
+  // sampel tiap 5 detik saat pintu tertutup (mulai 30 detik setelah ditutup), hitungan diulang
+  // kalau suhu naik > 0,2 °C, peringatan kalau minimal 3x turun dan total turun >= 1 °C,
+  // selesai kalau suhu naik lagi 1 °C dari titik terendah.
+  const deteksi = { sampel: [], waktuSampel: -Infinity, tutupSejak: -100, aktif: false, dari: null, terendah: null };
+  function cekSuhuTurun(second, opened, suhu) {
+    const d = deteksi;
+    if (d.aktif) {
+      d.terendah = Math.min(d.terendah, suhu);
+      if (suhu >= d.terendah + 1 - 0.01) { d.aktif = false; d.sampel = []; }
+      return;
+    }
+    if (opened) { d.tutupSejak = null; d.sampel = []; return; }
+    if (d.tutupSejak === null) d.tutupSejak = second;
+    if (second - d.tutupSejak < 30) { d.sampel = []; return; }
+    if (second - d.waktuSampel < 5) return;
+    d.waktuSampel = second;
+    const s = d.sampel;
+    if (s.length && suhu - s[s.length - 1] > 0.2 + 0.01) s.length = 0;
+    if (s.length === 24) s.shift();
+    s.push(suhu);
+    const langkahTurun = s.filter((v, i) => i > 0 && v - s[i - 1] <= -0.05).length;
+    if (s.length >= 4 && langkahTurun >= 3 && s[0] - suhu >= 1 - 0.01) {
+      d.aktif = true; d.dari = s[0]; d.terendah = suhu;
+    }
+  }
+  let previousDoor, previousAlarm, previousSuhuTurun;
   function tick() {
     const second = Math.floor((Date.now() - start) / 1000);
     const { opened, elapsed } = doorAt(second);
     const door = opened ? "TERBUKA" : "TERTUTUP";
     const warning = opened && elapsed >= Number(document.getElementById("limit").defaultValue);
+    const data = sample(second);
+    cekSuhuTurun(second, opened, data.suhu);
     if (door !== previousDoor) send("pintu", door);
     if (warning !== previousAlarm) send("alarm", warning ? "ON" : "OFF");
-    send("data", JSON.stringify({ ...sample(second), pintu: door, buka_detik: elapsed, alarm: warning }));
+    if (deteksi.aktif !== previousSuhuTurun) send("suhu_alarm", deteksi.aktif ? "ON" : "OFF");
+    send("data", JSON.stringify({ ...data, pintu: door, buka_detik: elapsed, alarm: warning,
+      suhu_turun: deteksi.aktif, turun_dari: deteksi.aktif ? deteksi.dari : null }));
     previousDoor = door;
     previousAlarm = warning;
+    previousSuhuTurun = deteksi.aktif;
   }
   setTimeout(() => {
     emit("connect");
@@ -630,6 +674,8 @@ const riwayat = [];        // {buka: Date, tutup: Date|null, alarm: bool}
 let jumlahBuka = 0;
 let pintu = null;          // "TERBUKA" / "TERTUTUP"
 let alarm = false;
+let suhuTurun = false;     // ESP32 mendeteksi suhu turun terus saat pintu tertutup (<TOPIK>/suhu_alarm)
+let turunDari = null;      // suhu saat mulai turun (dari field "turun_dari")
 let statusAlat = null;     // "online" / "offline"
 let dataTerakhirAt = 0;
 let bukaDetikTerakhir = 0;
@@ -1116,6 +1162,16 @@ function tampilPintu() {
 function tampilAlarm() {
   $("alarm-banner").hidden = !alarm;
   $("alarm-detik").textContent = Math.round(perkiraanBukaDetik());
+  tampilSuhuTurun();
+}
+
+function tampilSuhuTurun() {
+  $("suhu-banner").hidden = !suhuTurun;
+  if (!suhuTurun) return;
+  const kini = mentah[0] && typeof mentah[0].suhu === "number" ? mentah[0].suhu : null;
+  $("suhu-banner-teks").textContent = turunDari != null && kini != null
+    ? "suhu di sekitar kulkas turun dari " + fmt1(turunDari) + " °C ke " + fmt1(kini) + " °C"
+    : "suhu di sekitar kulkas terus turun";
 }
 
 function tampilAlat() {
@@ -1142,7 +1198,7 @@ function tampilRiwayat() {
 function tampilSensor(suhu, lembap, catatan, waktuData) {
   $("val-suhu").textContent = suhu == null ? "–" : fmt1(suhu);
   $("val-lembap").textContent = lembap == null ? "–" : fmt1(lembap);
-  $("note-suhu").textContent = catatan;
+  $("note-suhu").textContent = suhuTurun && suhu != null ? "Turun terus · " + catatan : catatan;
   $("note-lembap").textContent = catatan;
   $("last-data").textContent = waktuData;
 }
@@ -1150,7 +1206,7 @@ function tampilSensor(suhu, lembap, catatan, waktuData) {
 function tampilMentah() {
   if (!mentah.length) return;
   $("raw-body").innerHTML = mentah.map((r) =>
-    `<tr><td>${waktuLengkap(r.t)}</td><td>${r.suhu == null ? "gagal" : fmt1(r.suhu)}</td><td>${r.lembap == null ? "gagal" : fmt1(r.lembap)}</td><td>${r.pintu}</td><td>${r.alarm ? "Ya" : "Tidak"}</td></tr>`
+    `<tr><td>${waktuLengkap(r.t)}</td><td>${r.suhu == null ? "gagal" : fmt1(r.suhu)}</td><td>${r.lembap == null ? "gagal" : fmt1(r.lembap)}</td><td>${r.pintu}</td><td>${r.alarm && r.suhuTurun ? "Ya + suhu turun" : r.alarm ? "Ya" : r.suhuTurun ? "Suhu turun" : "Tidak"}</td></tr>`
   ).join("");
 }
 
@@ -1196,13 +1252,14 @@ client.on("message", (topic, message, packet) => {
       }
       while (titik.length && titik[0].t < sekarang - JENDELA_MS - 60000) titik.shift();
       if (!dobel(mentah)) {
-        mentah.unshift({ t, suhu, lembap, pintu: d.pintu, alarm: !!d.alarm });
+        mentah.unshift({ t, suhu, lembap, pintu: d.pintu, alarm: !!d.alarm, suhuTurun: !!d.suhu_turun });
         mentah.sort((a, b) => b.t - a.t);
         mentah.length = Math.min(mentah.length, 20);
       }
       dataTerakhirAt = t;
     }
     bukaDetikTerakhir = d.buka_detik || 0;
+    turunDari = typeof d.turun_dari === "number" ? d.turun_dari : null;
     if (!tersimpan && statusAlat !== "online") statusAlat = "online";
 
     let catatan;
@@ -1248,6 +1305,16 @@ client.on("message", (topic, message, packet) => {
     }
     tampilRiwayat();
     simpan();
+  }
+
+  else if (topic === TOPIK + "/suhu_alarm") {
+    const sebelum = suhuTurun;
+    suhuTurun = isi === "ON";
+    if (!packet.retain && suhuTurun !== sebelum) {
+      const kini = mentah[0] && typeof mentah[0].suhu === "number" ? " (sekarang " + fmt1(mentah[0].suhu) + " °C)" : "";
+      if (suhuTurun) alertPerubahan("Suhu turun terus", "Suhu di sekitar kulkas terus turun" + kini + " padahal pintu tertutup. Cek apakah pintu tertutup rapat atau karet pintunya bocor.", "is-warning", true, true);
+      else alertPerubahan("Suhu kembali normal", "Suhu di sekitar kulkas sudah naik lagi" + kini + ".", "is-good", false, true);
+    }
   }
 
   else if (topic === TOPIK + "/status") {
@@ -1324,7 +1391,7 @@ gambarSemua();
       if (row.cells.length !== 5) continue;
       for (const cell of [row.cells[3], row.cells[4]]) {
         const value = cell.textContent;
-        const tone = { TERBUKA: "", TERTUTUP: "calm", Ya: "alert", Tidak: "calm" }[value];
+        const tone = { TERBUKA: "", TERTUTUP: "calm", Ya: "alert", Tidak: "calm", "Suhu turun": "", "Ya + suhu turun": "alert" }[value];
         if (typeof tone !== "string") continue;
         const badge = document.createElement("span");
         badge.className = ("tag " + tone).trim();
@@ -1575,7 +1642,7 @@ gambarSemua();
     $("session-min").textContent = degrees(low);
     $("session-max").textContent = degrees(high);
     const values = points.map(p => p.suhu);
-    $("stability").textContent = !fresh || !known ? "Menunggu data baru" : values.length < 3 ? "Mengumpulkan sampel" :
+    $("stability").textContent = suhuTurun ? "Turun terus (kemungkinan udara dingin bocor)" : !fresh || !known ? "Menunggu data baru" : values.length < 3 ? "Mengumpulkan sampel" :
       Math.max(...values) - Math.min(...values) <= 1 ? "Stabil" : "Berfluktuasi";
   }
   client.on("message", (topic, message, packet) => {
